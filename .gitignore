@@ -1,0 +1,14 @@
+# Local editor, Python cache and environment files
+.vscode/
+.idea/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.log
+Thumbs.db
+Desktop.ini
