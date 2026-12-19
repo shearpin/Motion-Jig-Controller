@@ -1,5 +1,6 @@
 import json
 import math
+from itertools import cycle
 from pathlib import Path
 import re
 import tkinter as tk
@@ -9,6 +10,9 @@ from time import monotonic
 import serial
 from serial.tools import list_ports
 from controller import Link, GROUPS, describe, options, script
+
+
+PROFILE_GROUPS = {'Motor': '1234', 'Axis': 'xyzabc'}
 
 
 def row(parent, side='top'):
@@ -39,6 +43,7 @@ class App(tk.Tk):
         self.link = None
         self.snapshot = {}
         self.settings = {}
+        self.profile_values = {kind: {} for kind in PROFILE_GROUPS}
         self.backup = ''
         body = ttk.Frame(self, padding=12)
         body.pack(fill='both', expand=True)
@@ -49,13 +54,18 @@ class App(tk.Tk):
         self.connect = button(bar, 'Connect', self.toggle)
         self.status = label(bar, 'Disconnected')
         self.scan()
-        self.info = label(row(body), 'Firmware and reported positions will appear here')
+        self.info = label(row(body), 'Waiting for TinyG')
         foot = row(body,'bottom')
         bar = row(foot)
         left(tk.Button(bar, text='Feed hold  !', bg='#a33131', fg='white', command=lambda: self.io(lambda: self.link.hold())))
-        label(bar, 'Hold cancels unsent lines. Buffered moves may remain. Disconnecting does not stop motion.')
-        self.monitor = ScrolledText(foot, height=7, state='disabled', bg='#162b39', fg='#e4f6fa')
+        button(bar, 'Enable motors', lambda: self.send_command('$me'))
+        button(bar, 'Disable motors', lambda: self.send_command('$md'))
+        button(bar, 'Clear buffer', lambda: self.io(lambda: self.link.flush()))
+        self.monitor = ScrolledText(foot, height=5, state='disabled', bg='#162b39', fg='#e4f6fa')
         self.monitor.pack(fill='x')
+        self.position = label(row(foot), '')
+        self.live = {}
+        self.show_position()
         tabs = ttk.Notebook(body)
         tabs.pack(fill='both', expand=True, pady=6)
         config = ttk.Frame(tabs, padding=10)
@@ -81,20 +91,54 @@ class App(tk.Tk):
         label(bar, '   New value')
         self.value = left(ttk.Combobox(bar, width=20), True)
         button(bar, 'Write & read back', lambda: self.setting(True))
-        self.table = ttk.Treeview(config, columns=('Key','Setting','Current','Units / options'), show='headings', selectmode='browse')
-        for col, width in zip(self.table['columns'], (80,260,125,300)):
-            self.table.heading(col, text=col)
-            self.table.column(col, width=width)
-        scroll = ttk.Scrollbar(config, command=self.table.yview)
-        scroll.pack(side='right', fill='y')
-        self.table.configure(yscrollcommand=scroll.set)
-        self.table.pack(fill='both', expand=True)
-        self.table.bind('<<TreeviewSelect>>', self.select)
-        label(row(motion), 'Check G21 and G90/G91. With verified gearing, Y/Z use degrees and G94 feed uses °/min.')
+        self.config_tabs = ttk.Notebook(config)
+        self.config_tabs.pack(fill='both', expand=True)
+        self.tables = {}
+        for kind in ('All', *PROFILE_GROUPS):
+            panel = ttk.Frame(self.config_tabs)
+            self.config_tabs.add(panel, text='All settings' if kind == 'All' else kind + ' configuration')
+            if kind in PROFILE_GROUPS:
+                bar = row(panel)
+                button(bar, 'Save configuration', lambda k=kind: self.save_profile(k))
+                button(bar, 'Load configuration', lambda k=kind: self.load_profile(k))
+            table = ttk.Treeview(panel, columns=('Key','Setting','Current','Units / options'), show='headings', selectmode='browse')
+            for col, width in zip(table['columns'], (80,260,125,300)):
+                table.heading(col, text=col)
+                table.column(col, width=width)
+            scroll = ttk.Scrollbar(panel, command=table.yview)
+            scroll.pack(side='right', fill='y')
+            table.configure(yscrollcommand=scroll.set)
+            table.pack(fill='both', expand=True)
+            table.bind('<<TreeviewSelect>>', self.select)
+            self.tables[kind] = table
+        self.table = self.tables['All']
+        self.config_tabs.bind('<<NotebookTabChanged>>', self.change_config_tab)
         bar = row(motion)
-        label(bar, 'G-code')
+        label(bar, 'Distance mode')
+        for title, code in [('Relative (G91)', 'G91'), ('Absolute (G90)', 'G90')]:
+            button(bar, title, lambda c=code: self.move(c))
+        label(bar, 'Rapid moves (G0) use the active mode.')
+        for axis in 'XYZ':
+            bar = row(motion)
+            ttk.Label(bar, text=axis, width=3).grid(row=0, column=0, rowspan=2)
+            for r, sign in enumerate(('+', '-')):
+                for col, amount in enumerate((1, 5, 15, 45, 90, 180, 270, 360), 1):
+                    value = sign + str(amount)
+                    ttk.Button(bar, text=value, width=5, command=lambda a=axis, v=value: self.quick_move(a, v)).grid(row=r, column=col, sticky='ew')
+                    bar.columnconfigure(col, weight=1)
+            entry = ttk.Entry(bar, width=9)
+            entry.grid(row=0, column=9, rowspan=2, padx=5)
+            ttk.Button(bar, text='Send', command=lambda a=axis, e=entry: self.quick_move(a, e.get())).grid(row=0, column=10, rowspan=2)
+        bar = row(motion)
+        label(bar, 'Set current position to zero (G92)')
+        for axes in ('X', 'Y', 'Z', 'XYZ'):
+            button(bar, 'All XYZ' if axes == 'XYZ' else axes,
+                   lambda a=axes: self.move('G92 ' + ' '.join(axis+'0' for axis in a)))
+        bar = row(motion)
+        label(bar, 'TinyG command')
         self.command = left(ttk.Entry(bar), True)
-        button(bar, 'Send', lambda: self.move(self.command.get()))
+        button(bar, 'Send', lambda: self.send_command(self.command.get()))
+        self.command.bind('<Return>', lambda _: self.send_command(self.command.get()))
         bar = row(motion)
         button(bar, 'Open script', self.load)
         button(bar, 'Save script', lambda: self.save(self.text.get('1.0','end-1c'), '.nc'))
@@ -128,6 +172,8 @@ class App(tk.Tk):
             return messagebox.showerror('Connection failed', str(exc))
         self.link = Link(port, self.log, self.receive, self.done)
         self.settings.clear()
+        for values in self.profile_values.values():
+            values.clear()
         self.backup = ''
         self.key.set('')
         self.render()
@@ -135,6 +181,9 @@ class App(tk.Tk):
         self.connect.configure(text='Disconnect')
         self.snapshot = {}
         self.live = {}
+        self.show_position()
+        self.status_fields = cycle(('dist', 'posx', 'posy', 'posz', 'unit'))
+        self.next_status = 0
         self.info.configure(text='Waiting for TinyG')
         self.initializing = True
         self.log('Connected. Waiting for startup before JSON queries.')
@@ -145,6 +194,8 @@ class App(tk.Tk):
         self.port.configure(state='normal')
         self.connect.configure(text='Connect')
         self.status.configure(text='Disconnected')
+        self.live.clear()
+        self.show_position()
         self.log('Disconnected. Displayed values are cached.')
 
     def close(self):
@@ -171,22 +222,28 @@ class App(tk.Tk):
             if self.initializing and not link.blocked and monotonic() >= link.ready:
                 self.initializing = False
                 self.read_all()
+            elif not link.blocked and not link.current and not self.initializing and monotonic() >= self.next_status:
+                self.next_status = monotonic() + 0.3
+                self.io(lambda: link.read_position_field(next(self.status_fields)))
             self.status.configure(text='Blocked' if link.blocked else
-                                  f'Awaiting reply • {len(link.pending)} left' if link.current else
+                                  f'Awaiting reply • {len(link.pending)} left' if link.busy else
                                   'Starting' if monotonic() < link.ready else 'Connected')
         self.after(25, self.tick)
 
     def read_all(self):
         self.run([{k: None} for k in ['fb','fv','hv', *GROUPS]], full=True)
 
-    def run(self, requests, full=False):
+    def run(self, requests, full=False, verify=None):
         def start():
             self.link.start(requests)
             self.full = full
+            self.verify = verify or {}
             self.expected = requests[0] if len(requests) == 2 and 'gc' not in requests[0] else {}
             if full:
                 self.snapshot = {}
                 self.settings.clear()
+                for values in self.profile_values.values():
+                    values.clear()
                 self.backup = ''
                 self.render()
         self.io(start)
@@ -208,6 +265,13 @@ class App(tk.Tk):
                     continue
                 choices = options(token)
                 self.settings[token] = (describe(token), str(val), ' / '.join(choices))
+                for kind, groups in PROFILE_GROUPS.items():
+                    values = self.profile_values[kind]
+                    if (len(key) == 1 and key in groups) or token in values:
+                        values[token] = val
+                if token in self.verify and self.verify[token] != val:
+                    self.render()
+                    raise ValueError(f'Readback differs for {token}: expected {self.verify[token]}, received {val}')
                 if token in ('fb','fv','hv'):
                     self.live[token] = val
                 if token == 'fb' and val != 440.21:
@@ -216,8 +280,15 @@ class App(tk.Tk):
                     self.log(f'Readback differs for {token}. Requested {self.expected[token]}, received {val}')
             self.render()
         v = self.live
-        unit = {0:'in', 1:'° calibrated'}.get(v.get('unit'), 'controller units')
-        self.info.configure(text=f"Firmware {v.get('fv','—')}   Build {v.get('fb','—')}   Hardware {v.get('hv','—')}     |     Reported Y {v.get('posy','—')}   Z {v.get('posz','—')}   {unit}    State {v.get('stat','—')}")
+        self.info.configure(text=f"Firmware {v.get('fv','—')}   Build {v.get('fb','—')}   Hardware {v.get('hv','—')}    State {v.get('stat','—')}")
+        self.show_position()
+
+    def show_position(self):
+        v = self.live
+        coords = '     '.join(f"{axis.upper()}  {v.get('pos'+axis, '—')}" for axis in 'xyz')
+        mode = {0: 'Absolute (G90)', 1: 'Relative (G91)'}.get(v.get('dist'), '—')
+        unit = {0: 'in', 1: 'mm'}.get(v.get('unit'), '')
+        self.position.configure(text=f'Reported position   {coords}   {unit}        Distance mode   {mode}')
 
     def done(self):
         if self.full:
@@ -227,16 +298,25 @@ class App(tk.Tk):
         self.log('Acknowledged. Check readback or wait for physical motion to finish.')
 
     def render(self, *_):
-        self.table.delete(*self.table.get_children())
+        for table in self.tables.values():
+            table.delete(*table.get_children())
         for key, fields in self.settings.items():
             if self.search.get().lower() in ' '.join((key,*fields)).lower():
                 name, value, units = fields
                 choices = options(key, units)
                 current = next((c for c in choices if c.split()[0] == value), value)
-                self.table.insert('', 'end', iid=key, values=('$'+key,name,current,units))
+                for kind, table in self.tables.items():
+                    if kind == 'All' or key in self.profile_values[kind]:
+                        table.insert('', 'end', iid=key, values=('$'+key,name,current,units))
 
-    def select(self, _):
-        for key in self.table.selection():
+    def change_config_tab(self, _):
+        self.key.set('')
+        kind = self.config_tabs.tab(self.config_tabs.select(), 'text').split()[0]
+        for key in self.tables[kind].selection():
+            self.key.set(key)
+
+    def select(self, event):
+        for key in event.widget.selection():
             self.key.set(key)
 
     def token(self):
@@ -271,22 +351,67 @@ class App(tk.Tk):
         except ValueError:
             return self.log('Enter a finite numeric value.')
         change = {key: int(number) if number.is_integer() else number}
-        if messagebox.askokcancel('Write configuration', f'Send {change} to {self.port.get()}?\nChanges may persist or interrupt communication.'):
-            self.run([change, query])
+        self.run([change, query])
+
+    def quick_move(self, axis, value):
+        value = value.strip()
+        if not re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)', value) or not math.isfinite(float(value)):
+            return self.log('Enter a finite decimal distance or position.')
+        self.move(f'G0 {axis}{value.lstrip("+")}')
+
+    def send_command(self, source):
+        line = source.strip()
+        if not line or not line.isascii() or not line.isprintable() or len(line) > 240:
+            return self.log('Enter one ASCII command, up to 240 characters.')
+        if line == '!':
+            self.io(lambda: self.link.hold())
+        elif line == '%':
+            self.io(lambda: self.link.flush())
+        elif line == '~':
+            self.io(lambda: self.link.send(b'~'))
+        else:
+            self.run([line])
 
     def move(self, source):
         try:
             lines = script(source)
         except ValueError as exc:
             return self.log(str(exc))
-        if messagebox.askokcancel('Confirm motion', f'Send {len(lines)} line(s) to {self.port.get()}?\nFirst line: {lines[0]}\nVerify clearance, units, feed and positioning mode.'):
-            self.run([{"gc": line} for line in lines])
+        self.run([{"gc": line} for line in lines])
 
     def export(self):
         if self.backup:
             self.save(self.backup, '.json')
         else:
             self.log('Complete Read all before saving a report.')
+
+    def save_profile(self, kind):
+        if not self.backup or (self.link and (self.link.busy or self.link.blocked)):
+            return self.log('Complete Read all before saving a configuration.')
+        self.save(json.dumps({'kind': kind, 'settings': self.profile_values[kind]}, indent=2), '.json')
+
+    def load_profile(self, kind):
+        if not self.link or not self.backup or self.link.busy or self.link.blocked:
+            return self.log('Connect and complete Read all before loading a configuration.')
+        name = filedialog.askopenfilename(filetypes=[('Configuration JSON', '*.json'), ('All files', '*')])
+        if not name:
+            return
+        try:
+            profile = json.loads(Path(name).read_text(encoding='utf-8-sig'))
+            if not isinstance(profile, dict) or profile.get('kind') != kind:
+                raise ValueError(f'Select a {kind.lower()} configuration file.')
+            values = profile.get('settings')
+            if not isinstance(values, dict) or not values:
+                raise ValueError('No configuration settings found.')
+            for key, number in values.items():
+                if key not in self.profile_values[kind] or type(number) not in (int, float) or not math.isfinite(number):
+                    raise ValueError(f'Unsupported setting or value for {key}.')
+        except (OSError, ValueError, OverflowError) as exc:
+            return messagebox.showerror('Load failed', str(exc))
+        requests = []
+        for key, number in values.items():
+            requests.extend([{key: number}, {key: None}])
+        self.run(requests, verify=values)
 
     def save(self, data, ext):
         name = filedialog.asksaveasfilename(defaultextension=ext)

@@ -54,33 +54,56 @@ class Link:
         self.pending = deque()
         self.current = None
         self.blocked = False
+        self.telemetry = False
         self.ready = monotonic() + 2
 
-    def send(self, data):
+    def send(self, data, quiet=False):
         if self.port.write(data) != len(data):
             raise OSError('Incomplete serial write')
-        self.log('> ' + data.decode().strip())
+        if not quiet:
+            self.log('> ' + data.decode().strip())
+
+    @property
+    def busy(self):
+        return bool(self.pending or (self.current and not self.telemetry))
 
     def start(self, requests):
-        if self.blocked or self.current or monotonic() < self.ready:
+        if self.blocked or self.busy or monotonic() < self.ready:
             raise ValueError('Starting, busy or blocked. Check the monitor.')
         self.pending.extend(requests)
-        self.advance()
+        if not self.current:
+            self.advance()
+
+    def read_position_field(self, key):
+        self.telemetry = True
+        self.start([{key: None}])
 
     def advance(self):
         self.current = self.pending.popleft()
-        self.send((json.dumps(self.current, separators=(',', ':'), allow_nan=False) + '\n').encode())
+        if isinstance(self.current, str):
+            self.send((self.current + '\n').encode('ascii'))
+            if self.current[0].upper() in '$?H':
+                # Text commands switch the board to text mode. A distinct query
+                # restores JSON and delimits even silent or multiline replies.
+                self.send(b'{"dist":null}\n')
+        else:
+            self.send((json.dumps(self.current, separators=(',', ':'), allow_nan=False) + '\n').encode(), quiet=self.telemetry)
         self.deadline = monotonic() + 10
 
     def stop(self, reason):
         self.pending.clear()
         self.current = None
+        self.telemetry = False
         self.blocked = True
         self.log(reason + ' • Sending stopped. Check controller before reconnecting.')
 
     def hold(self):
         self.stop('Hold requested')
         self.send(b'!')
+
+    def flush(self):
+        self.stop('Buffer clear requested')
+        self.send(b'!%')
 
     def message(self, packet):
         if not isinstance(packet, dict):
@@ -104,6 +127,12 @@ class Link:
             raise ValueError(f'TinyG status {footer[1]}')
         if not self.current:
             return False
+        if isinstance(self.current, str):
+            if self.current[0].upper() in '$?H':
+                if 'dist' not in body:
+                    return False
+                self.receive('sr', {'dist': body['dist']})
+            return True
         key = next(iter(self.current))
         if key == 'gc':
             if any(k not in ('gc','n','msg','f','line') for k in body):
@@ -111,7 +140,10 @@ class Link:
         elif key not in body or body[key] is None:
             raise ValueError(f'Missing {key} response. Check JSON verbosity ($jv=3 or higher)')
         elif self.current[key] is None:
-            self.receive(key, body[key])
+            if self.telemetry:
+                self.receive('sr', {key: body[key]})
+            else:
+                self.receive(key, body[key])
         return True
 
     def poll(self):
@@ -124,10 +156,17 @@ class Link:
             line = raw.decode('ascii','replace').strip()
             if not line:
                 continue
-            self.log('< ' + line)
-            if self.blocked or (not self.current and not line.startswith('{')):
+            if not self.telemetry:
+                self.log('< ' + line)
+            if not line.startswith('{') and (not self.current or isinstance(self.current, str)):
                 continue
             try:
+                if self.blocked:
+                    packet = decode(line) if line.startswith('{') else None
+                    status = packet.get('sr') if isinstance(packet, dict) else None
+                    if isinstance(status, dict):
+                        self.receive('sr', status)
+                    continue
                 if self.message(decode(line)):
                     if ack:
                         raise ValueError('Unexpected extra acknowledgement')
@@ -135,11 +174,14 @@ class Link:
             except ValueError as error:
                 self.stop(str(error))
         if self.current and ack:
+            telemetry = self.telemetry
+            self.telemetry = False
             if self.pending:
                 self.advance()
             else:
                 self.current = None
-                self.done()
+                if not telemetry:
+                    self.done()
         elif self.current and monotonic() > self.deadline:
             self.stop('No JSON acknowledgement. Check serial settings and $jv')
 
