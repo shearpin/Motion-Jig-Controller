@@ -9,7 +9,7 @@ from tkinter.scrolledtext import ScrolledText
 from time import monotonic
 import serial
 from serial.tools import list_ports
-from controller import Link, GROUPS, describe, options, script
+from controller import AXIS, MOTOR, Link, GROUPS, describe, options, script
 
 
 PROFILE_GROUPS = {'Motor': '1234', 'Axis': 'xyzabc'}
@@ -61,6 +61,7 @@ class App(tk.Tk):
         button(bar, 'Enable motors', lambda: self.send_command('$me'))
         button(bar, 'Disable motors', lambda: self.send_command('$md'))
         button(bar, 'Clear buffer', lambda: self.io(lambda: self.link.flush()))
+        button(bar, 'Status', self.request_status)
         self.monitor = ScrolledText(foot, height=5, state='disabled', bg='#162b39', fg='#e4f6fa')
         self.monitor.pack(fill='x')
         self.position = label(row(foot), '')
@@ -91,9 +92,18 @@ class App(tk.Tk):
         label(bar, '   New value')
         self.value = left(ttk.Combobox(bar, width=20), True)
         button(bar, 'Write & read back', lambda: self.setting(True))
-        self.config_tabs = ttk.Notebook(config)
+        style = ttk.Style(self)
+        style.element_create('Config.tab', 'from', 'clam', 'Notebook.tab')
+        style.layout('Config.TNotebook.Tab', [('Config.tab', {'sticky': 'nswe', 'children':
+            [('Notebook.padding', {'sticky': 'nswe', 'children': [('Notebook.label', {'sticky': ''})]})]})])
+        style.configure('Config.TNotebook.Tab', padding=(14, 6), font='TkHeadingFont',
+                        background='#d7e2eb', foreground='#18364b', bordercolor='#708797')
+        style.map('Config.TNotebook.Tab', background=[('selected', '#225875'), ('active', '#c2d8e7')],
+                  foreground=[('selected', 'white')])
+        self.config_tabs = ttk.Notebook(config, style='Config.TNotebook')
         self.config_tabs.pack(fill='both', expand=True)
         self.tables = {}
+        self.highlights = {}
         for kind in ('All', *PROFILE_GROUPS):
             panel = ttk.Frame(self.config_tabs)
             self.config_tabs.add(panel, text='All settings' if kind == 'All' else kind + ' configuration')
@@ -101,16 +111,33 @@ class App(tk.Tk):
                 bar = row(panel)
                 button(bar, 'Save configuration', lambda k=kind: self.save_profile(k))
                 button(bar, 'Load configuration', lambda k=kind: self.load_profile(k))
-            table = ttk.Treeview(panel, columns=('Key','Setting','Current','Units / options'), show='headings', selectmode='browse')
-            for col, width in zip(table['columns'], (80,260,125,300)):
+            if kind == 'All':
+                columns = ('Key','Setting','Current','Units / options')
+                widths = (80,260,125,300)
+            else:
+                groups = PROFILE_GROUPS[kind]
+                columns = ('Key', 'Setting', *(f'M{g}' if kind == 'Motor' else g.upper() for g in groups))
+                widths = (50, 175, *(90 for g in groups))
+            table = ttk.Treeview(panel, columns=columns, show='headings', selectmode='browse' if kind == 'All' else 'none')
+            for col, width in zip(columns, widths):
                 table.heading(col, text=col)
                 table.column(col, width=width)
             scroll = ttk.Scrollbar(panel, command=table.yview)
             scroll.pack(side='right', fill='y')
-            table.configure(yscrollcommand=scroll.set)
             table.pack(fill='both', expand=True)
-            table.bind('<<TreeviewSelect>>', self.select)
             self.tables[kind] = table
+            if kind == 'All':
+                table.configure(yscrollcommand=scroll.set)
+                table.bind('<<TreeviewSelect>>', self.select)
+            else:
+                self.highlights[kind] = tk.Label(table, bg='#225875', fg='white', anchor='w', padx=3)
+                def scrolled(first, last, k=kind, s=scroll):
+                    s.set(first, last)
+                    self.highlight(k)
+                table.configure(yscrollcommand=scrolled)
+                table.bind('<Button-1>', lambda e, k=kind: self.select_cell(e, k))
+                table.bind('<Configure>', lambda e, k=kind: self.after_idle(self.highlight, k))
+                table.bind('<B1-Motion>', lambda e, k=kind: self.after_idle(self.highlight, k), add='+')
         self.table = self.tables['All']
         self.config_tabs.bind('<<NotebookTabChanged>>', self.change_config_tab)
         bar = row(motion)
@@ -126,9 +153,10 @@ class App(tk.Tk):
                     value = sign + str(amount)
                     ttk.Button(bar, text=value, width=5, command=lambda a=axis, v=value: self.quick_move(a, v)).grid(row=r, column=col, sticky='ew')
                     bar.columnconfigure(col, weight=1)
+            ttk.Button(bar, text='0', width=5, command=lambda a=axis: self.quick_move(a, '0')).grid(row=0, column=9, rowspan=2, sticky='ns')
             entry = ttk.Entry(bar, width=9)
-            entry.grid(row=0, column=9, rowspan=2, padx=5)
-            ttk.Button(bar, text='Send', command=lambda a=axis, e=entry: self.quick_move(a, e.get())).grid(row=0, column=10, rowspan=2)
+            entry.grid(row=0, column=10, rowspan=2, padx=5)
+            ttk.Button(bar, text='Send', command=lambda a=axis, e=entry: self.quick_move(a, e.get())).grid(row=0, column=11, rowspan=2)
         bar = row(motion)
         label(bar, 'Set current position to zero (G92)')
         for axes in ('X', 'Y', 'Z', 'XYZ'):
@@ -233,6 +261,12 @@ class App(tk.Tk):
     def read_all(self):
         self.run([{k: None} for k in ['fb','fv','hv', *GROUPS]], full=True)
 
+    def request_status(self):
+        if self.link and self.link.blocked:
+            self.io(lambda: self.link.send(b'{"sr":null}\n'))
+        else:
+            self.run([{'sr': None}])
+
     def run(self, requests, full=False, verify=None):
         def start():
             self.link.start(requests)
@@ -276,8 +310,11 @@ class App(tk.Tk):
                     self.live[token] = val
                 if token == 'fb' and val != 440.21:
                     self.log('Firmware differs from target build 440.21')
-                if token in self.expected and self.expected[token] != val:
-                    self.log(f'Readback differs for {token}. Requested {self.expected[token]}, received {val}')
+                if token in self.expected:
+                    if self.expected[token] != val:
+                        self.log(f'Readback differs for {token}. Requested {self.expected[token]}, received {val}')
+                    else:
+                        self.log(f'Readback confirmed: ${token} = {val}')
             self.render()
         v = self.live
         self.info.configure(text=f"Firmware {v.get('fv','—')}   Build {v.get('fb','—')}   Hardware {v.get('hv','—')}    State {v.get('stat','—')}")
@@ -300,14 +337,46 @@ class App(tk.Tk):
     def render(self, *_):
         for table in self.tables.values():
             table.delete(*table.get_children())
+        search = self.search.get().lower()
+        matches = set()
         for key, fields in self.settings.items():
-            if self.search.get().lower() in ' '.join((key,*fields)).lower():
+            if search in ' '.join((key,*fields)).lower():
+                matches.add(key)
                 name, value, units = fields
                 choices = options(key, units)
                 current = next((c for c in choices if c.split()[0] == value), value)
-                for kind, table in self.tables.items():
-                    if kind == 'All' or key in self.profile_values[kind]:
-                        table.insert('', 'end', iid=key, values=('$'+key,name,current,units))
+                self.table.insert('', 'end', iid=key, values=('$'+key,name,current,units))
+        for kind, groups in PROFILE_GROUPS.items():
+            values = self.profile_values[kind]
+            names = MOTOR if kind == 'Motor' else AXIS
+            for suffix in dict.fromkeys(key[1:] for key in values if key in matches):
+                cells = [values.get(g+suffix, '—') for g in groups]
+                self.tables[kind].insert('', 'end', iid=suffix, values=(suffix, names.get(suffix, suffix), *cells))
+            self.highlight(kind)
+
+    def select_cell(self, event, kind):
+        table = event.widget
+        if table.identify_region(event.x, event.y) != 'cell':
+            return
+        column = int(table.identify_column(event.x)[1:]) - 3
+        suffix = table.identify_row(event.y)
+        groups = PROFILE_GROUPS[kind]
+        key = groups[column] + suffix if 0 <= column < len(groups) else ''
+        self.key.set(key if key in self.profile_values[kind] else '')
+        return 'break'
+
+    def highlight(self, kind):
+        key = self.token()
+        table = self.tables[kind]
+        badge = self.highlights[kind]
+        badge.place_forget()
+        if key in self.profile_values[kind] and table.exists(key[1:]):
+            col = PROFILE_GROUPS[kind].index(key[0]) + 2
+            bounds = table.bbox(key[1:], table['columns'][col])
+            if bounds:
+                x, y, width, height = bounds
+                badge.configure(text=str(self.profile_values[kind][key]))
+                badge.place(x=x, y=y, width=width, height=height)
 
     def change_config_tab(self, _):
         self.key.set('')
@@ -324,6 +393,8 @@ class App(tk.Tk):
 
     def editor(self, *_):
         key = self.token()
+        for kind in self.highlights:
+            self.highlight(kind)
         name, value, units = self.settings.get(key, ('Unknown setting', '', ''))
         choices = options(key, units)
         self.detail.configure(text=f'{name}    •    Current  {value or "unknown"}    {units}')

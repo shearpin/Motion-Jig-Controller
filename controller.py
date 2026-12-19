@@ -6,7 +6,7 @@ from time import monotonic
 
 OPTIONS = {
     'ma': ['0 X','1 Y','2 Z','3 A','4 B','5 C'],
-    'mi': ['1 Full','2 Half','4 Quarter','8 Eighth'],
+    'mi': ['1 Full','2 Half','4 Quarter','8 Eighth','16 Sixteenth (external)','32 Thirty-second (external)'],
     'po': ['0 Normal','1 Reversed'],
     'pm': ['0 Disabled','1 Always on','2 In cycle','3 When moving'],
     'am': ['0 Disabled','1 Standard','2 Inhibited'],
@@ -108,6 +108,14 @@ class Link:
     def message(self, packet):
         if not isinstance(packet, dict):
             raise ValueError('Expected a JSON object')
+        error = packet.get('er')
+        if (set(packet) == {'er'} and isinstance(error, dict)
+                and error.get('st') == 9 and error.get('msg') == 'File not open'
+                and isinstance(self.current, dict) and self.pending):
+            key = next(iter(self.current))
+            if self.current[key] is not None and self.pending[0] == {key: None}:
+                self.log(f'TinyG reported File not open for {key}. Waiting for acknowledgement and readback. Persistence is unconfirmed.')
+                return False
         if 'er' in packet or 'err' in packet:
             raise ValueError('Controller exception')
         status = packet.get('sr')
@@ -134,7 +142,14 @@ class Link:
                 self.receive('sr', {'dist': body['dist']})
             return True
         key = next(iter(self.current))
-        if key == 'gc':
+        if key == 'sr':
+            status = body.get('sr')
+            if not isinstance(status, dict):
+                raise ValueError('Missing status report')
+            self.receive('sr', status)
+            if status.get('stat') in (2, 11, 12, 13):
+                raise ValueError('Controller alarm or shutdown')
+        elif key == 'gc':
             if any(k not in ('gc','n','msg','f','line') for k in body):
                 raise ValueError('Unexpected motion response')
         elif key not in body or body[key] is None:
@@ -164,6 +179,11 @@ class Link:
                 if self.blocked:
                     packet = decode(line) if line.startswith('{') else None
                     status = packet.get('sr') if isinstance(packet, dict) else None
+                    if isinstance(packet, dict) and isinstance(packet.get('r'), dict):
+                        body = packet['r']
+                        footer = packet.get('f', body.get('f'))
+                        if isinstance(footer, list) and len(footer) >= 2 and footer[1] == 0:
+                            status = body.get('sr', status)
                     if isinstance(status, dict):
                         self.receive('sr', status)
                     continue

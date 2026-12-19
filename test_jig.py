@@ -116,7 +116,7 @@ class Controls(unittest.TestCase):
                 settings = json.loads(Path(path).read_text())['settings']
                 self.assertIn(key, settings)
                 self.assertNotIn('baud', settings)
-                self.assertEqual(set(app.tables[kind].get_children()), set(settings))
+                self.assertEqual(set(app.tables[kind].get_children()), {key[1:] for key in settings})
                 with patch.object(jig.filedialog, 'askopenfilename', return_value=path), patch.object(
                         jig.messagebox, 'askokcancel', return_value=True):
                     app.load_profile(kind)
@@ -139,6 +139,11 @@ class Controls(unittest.TestCase):
                 yield from descendants(child)
         buttons = [w for w in descendants(app) if isinstance(w, jig.ttk.Button)]
         with patch.object(app, 'move') as move:
+            zeros = [w for w in buttons if w['text'] == '0']
+            self.assertEqual(len(zeros), 3)
+            for axis, widget in zip('XYZ', zeros):
+                widget.invoke()
+                move.assert_called_with(f'G0 {axis}0')
             for mode in ('Relative (G91)', 'Absolute (G90)'):
                 next(w for w in buttons if w['text'] == mode).invoke()
                 move.assert_called_with(mode[-4:-1])
@@ -159,6 +164,34 @@ class Controls(unittest.TestCase):
             app.quick_move('X', '1 Y20')
             move.assert_not_called()
 
+    def test_comparison_cell_write(self):
+        app = self.app
+        app.deiconify()
+        app.next_status = float('inf')
+        app.update()
+        for index, kind, prefix, suffix, column, value in (
+                (1, 'Motor', '2', 'mi', 'M2', 16), (1, 'Motor', '2', 'mi', 'M2', 32),
+                (2, 'Axis', 'x', 'vm', 'X', 125)):
+            app.config_tabs.select(index)
+            app.update()
+            table = app.tables[kind]
+            table.see(suffix)
+            app.update_idletasks()
+            x, y, width, height = table.bbox(suffix, column)
+            table.event_generate('<Button-1>', x=x+width//2, y=y+height//2)
+            self.assertEqual(app.key.get(), prefix+suffix)
+            self.assertEqual(app.highlights[kind].winfo_manager(), 'place')
+            self.assertFalse(table.selection())
+            if suffix == 'mi':
+                app.value.set(next(c for c in app.value['values'] if c.startswith(str(value)+' ')))
+            else:
+                app.value.set(str(value))
+            app.setting(True)
+            self.assertEqual(app.link.current, {prefix+suffix: value})
+            self.reply(value)
+            self.reply(value)
+            self.assertEqual(table.set(suffix, column), str(value))
+
     def test_console_and_status(self):
         app = self.app
         for command in ('$me', '$md', '$2tr', '?'):
@@ -178,6 +211,42 @@ class Controls(unittest.TestCase):
         self.assertFalse(app.link.current)
         self.assertFalse(app.link.pending)
         self.assertTrue(app.link.blocked)
+
+    def test_zfr_write_with_separate_exception(self):
+        app = self.app
+        app.receive('z', {'fr': 800})
+        app.key.set('zfr')
+        app.value.set('10000')
+        app.setting(True)
+        self.port.write.assert_called_with(b'{"zfr":10000}\n')
+        self.port.read.return_value = (b'{"zfr":10000}\n'
+                                      b'{"er":{"fb":440.20,"st":9,"msg":"File not open"}}\n')
+        app.link.poll()
+        self.assertFalse(app.link.blocked)
+        self.assertEqual(app.link.current, {'zfr': 10000})
+        self.port.read.return_value = b'{"r":{"zfr":10000},"f":[1,0,14,8377]}\n'
+        app.link.poll()
+        self.port.write.assert_called_with(b'{"zfr":null}\n')
+        self.reply(10000)
+        self.assertEqual(app.profile_values['Axis']['zfr'], 10000)
+        self.assertIn('Readback confirmed: $zfr = 10000', app.monitor.get('1.0', 'end'))
+        self.assertFalse(app.link.blocked)
+        self.assertFalse(app.link.busy)
+
+    def test_status_button_while_connected_and_blocked(self):
+        app = self.app
+        bar = app.monitor.frame.master.winfo_children()[0]
+        status = next(w for w in bar.winfo_children() if w.cget('text') == 'Status')
+        for blocked in (False, True):
+            app.link.blocked = blocked
+            status.invoke()
+            self.port.write.assert_called_with(b'{"sr":null}\n')
+            self.port.read.return_value = b'{r:{sr:{posz:4,dist:1,stat:3}},f:[1,0]}\n'
+            app.link.poll()
+            self.assertEqual(app.live['posz'], 4)
+            self.assertIn('Relative (G91)', app.position['text'])
+            self.assertEqual(app.link.blocked, blocked)
+            self.assertFalse(app.link.busy)
 
 
 class Protocol(unittest.TestCase):
@@ -203,6 +272,11 @@ class Protocol(unittest.TestCase):
 
     def test_bad_footer(self):
         self.port.read.return_value = b'{"r":{}}\n'
+        self.link.poll()
+        self.assertTrue(self.link.blocked)
+
+    def test_file_exception_during_motion(self):
+        self.port.read.return_value = b'{er:{st:9,msg:"File not open"}}\n'
         self.link.poll()
         self.assertTrue(self.link.blocked)
 
