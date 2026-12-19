@@ -12,3 +12,6 @@ venv/
 *.log
 Thumbs.db
 Desktop.ini
+
+# Original distribution archive (kept locally)
+/Motion-Jig-Controller.zip

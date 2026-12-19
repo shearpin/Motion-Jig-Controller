@@ -1,0 +1,9 @@
+date,axis,trial,approach,command_deg,expected_shaft_turns,feed_deg_per_min,measured_output_deg,error_deg,load,notes
+,Y,1,,45,0.75,,,,,
+,Y,1,,90,1.5,,,,,
+,Y,1,,180,3,,,,,
+,Y,1,,360,6,,,,,
+,Z,1,,45,0.75,,,,,
+,Z,1,,90,1.5,,,,,
+,Z,1,,180,3,,,,,
+,Z,1,,360,6,,,,,
