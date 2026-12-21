@@ -1,14 +1,21 @@
 # Motion Jig Controller
 
-Motion Control Fixture • Synthetos TinyG • commissioning pending
+Motion Control Fixture • Synthetos TinyG
 
-TinyG treats Y and Z as linear axes. In metric mode the intended scale is one controller unit (displayed as mm) per degree of geared output. Keep software compatible with TinyG G-code and preserve working motion sequences. Label output angles in degrees and speeds in degrees/minute or degrees/second. Keep commanded displacement, shaft motion and measured output separate.
+TinyG treats X, Y, and Z as linear axes. In metric mode the intended scale is one controller unit (displayed as mm) per degree of geared output.
+TinyG accepts G-code commands
+Common commands:
+G90 - absolute movement mode
+G91 - relative movement mode
+G92 - zero axes
+G0 - jog/fast move
 
-## Hardware from the handoff
+## Hardware
 
-- Y uses M2, a JUGETEK 42JT47-1684A NEMA 17 with a 0.9° step, 400 steps/rev, 1.68 A rated phase current, 1.65 Ω phase resistance, 2.8 mH phase inductance and 0.431 N·m (61.1 oz·in) holding torque. Body length is about 47 mm. The 5 mm shaft has one flat.
-- Z uses M1 and M3 together, both reported as NEMA 17 with 1.8° steps and 200 steps/rev. Confirm models and mechanical direction for each motor. M4 is reported disabled.
-- Both axes assume a 10-tooth driver and a 60-tooth driven gear. Verify both counts on each drive.
+- X uses M3, NEMA 17 with 1.8° steps and 200 steps/rev. 15 tooth drive pulley and 60 tooth driven pulley.
+- Y uses M2, a JUGETEK 42JT47-1684A NEMA 17 with a 0.9° step, 400 steps/rev, 1.68 A rated phase current, 1.65 Ω phase resistance, 2.8 mH phase inductance and 0.431 N·m (61.1 oz·in) holding torque. Body length is about 47 mm. The 5 mm shaft has one flat. 10 tooth drive pulley and 60 tooth driven pulley.
+- Z uses M1, NEMA 17 with 1.8° steps and 200 steps/rev. 10 tooth drive pulley and 60 tooth driven pulley.
+- M4 is reported disabled.
 
 ## Calibration
 
@@ -19,6 +26,11 @@ For drive teeth D, driven teeth G, native step angle θ in degrees and microstep
 - Shaft revolutions = commanded displacement / configured TR
 - Ideal output degrees = shaft revolutions × physical travel per motor revolution
 
+For current hardware:
+ - M3 $tr=90 (360 * 60 tooth / 15 tooth)
+ - M2 $tr=60 (360 * 60 tooth / 10 tooth)
+ - M1 $tr=60 (360 * 60 tooth / 10 tooth)
+
 At 6:1 the old Y setting `$2tr=90` predicts one shaft turn and 60° output for a 90° command, matching the reported observation. With TR 60 the same command requests 1.5 shaft turns. This assumes the configured motor step angle and microstepping match the hardware.
 
 | Axis | Microsteps/full step | Microsteps/shaft rev | Output °/full step |
@@ -27,61 +39,6 @@ At 6:1 the old Y setting `$2tr=90` predicts one shaft turn and 60° output for a
 | Z per motor | 8 | 1600 | 0.30 |
 
 Each motor gives 9600 nominal microsteps/output rev, 26.6667 per output degree or 0.0375° per microstep. Backlash, load and microstep nonlinearity affect accuracy. Run `python3 check.py` offline to check the proposal and print expected motion.
-
-## Proposed motor settings
-
-Reference only. No controller readback or complete backup is available. Only the old Y travel setting was identified in troubleshooting. Compare all fields with live settings before deciding which to change.
-
-```text
-$1ma=2
-$1sa=1.8
-$1tr=60
-$1mi=8
-$1po=0
-$1pm=2
-$2ma=1
-$2sa=0.9
-$2tr=60
-$2mi=4
-$2po=0
-$2pm=2
-$3ma=2
-$3sa=1.8
-$3tr=60
-$3mi=8
-$3po=0
-$3pm=2
-$4pm=0
-```
-
-## Existing Y settings
-
-Reported values only. Speeds, limits and homing behavior remain unvalidated.
-
-```text
-$yam=1
-$yvm=10000
-$yfr=10000
-$ytn=0
-$ytm=0
-$yjm=7
-$yjh=10000
-$yjd=0.1000
-$ysn=1
-$ysx=0
-$ysv=3000
-$ylv=100
-$ylb=10
-$yzb=1
-```
-
-## Commissioning record
-
-1. Save a dated full configuration dump and firmware version before edits. Inventory controller software, motion sequences, units and coordinate modes. Confirm tooth counts, models, driver currents and paired Z polarity before coupled operation.
-2. Check clearance, cable travel, stop controls and limit switches. Review homing direction, speeds and zero offsets before homing. Verify approved changes by readback. A lower TR increases shaft speed at a given feed.
-3. Start with a small low-speed movement on one axis at a time. Check direction and Z synchronization. Stop on binding or disagreement. Only test larger displacements within verified safe travel.
-4. Use measurements.csv for independent trials from a known reference. Record signed displacement, tracking complete turns through 360°. Repeat each target from both approach directions under the same load. Compare within-direction spread for repeatability and opposite-direction means for reversal error. Measure backlash separately by recording lost motion after reversal.
-5. Once scale is verified, tune speed, jerk, acceleration behavior and driver current one change at a time. Retest at low speed before normal use and archive the final configuration.
 
 ## Desktop interface
 
